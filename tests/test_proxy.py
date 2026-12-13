@@ -413,3 +413,145 @@ async def test_virtualized_channels_dedup_suppresses_radio_command(mock_serial_c
         await proxy_task
     except asyncio.CancelledError:
         pass
+
+
+class FakeAir:
+    """The radio side of the link: every live connection hears every event.
+
+    A real BLEConnection whose link is never closed keeps its notification
+    subscription (and, on Linux, its D-Bus connection), so it keeps delivering
+    events even after the proxy has stopped using it.
+    """
+
+    def __init__(self):
+        self.connections = []
+
+    def live(self):
+        return [c for c in self.connections if c.link_up]
+
+    async def emit(self, payload: bytes):
+        for connection in self.live():
+            await connection.reader.handle_rx(payload)
+
+
+class FakeBleConnection:
+    def __init__(self, air, disconnect_error=None):
+        self.air = air
+        self.link_up = False
+        self.reader = None
+        self.on_disconnect = None
+        self.disconnect_calls = 0
+        self.disconnect_error = disconnect_error
+
+    async def connect(self):
+        self.link_up = True
+        return "AA:BB:CC:DD:EE:FF"
+
+    async def disconnect(self):
+        self.disconnect_calls += 1
+        if self.disconnect_error:
+            raise self.disconnect_error
+        self.link_up = False
+
+    async def send(self, data):
+        pass
+
+    def set_disconnect_callback(self, handler):
+        self.on_disconnect = handler
+
+    def set_reader(self, reader):
+        self.reader = reader
+
+    async def report_write_timeout(self):
+        # What meshcore's BLEConnection.send() does on a write timeout: it
+        # reports a disconnect but leaves the link (and notify session) up.
+        await self.on_disconnect("ble_write_timeout")
+
+
+async def _wait_for(predicate, timeout=5.0):
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.05)
+
+
+async def _read_frames(reader, timeout=0.5):
+    """Read all complete frames that arrive within the timeout."""
+    data = b""
+    try:
+        while True:
+            chunk = await asyncio.wait_for(reader.read(4096), timeout=timeout)
+            if not chunk:
+                break
+            data += chunk
+    except asyncio.TimeoutError:
+        pass
+    frames = []
+    while len(data) >= 3:
+        assert data[0:1] == b"\x3e"
+        size = int.from_bytes(data[1:3], "little")
+        frames.append(data[3 : 3 + size])
+        data = data[3 + size :]
+    return frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_error", [None, RuntimeError("D-Bus gone")])
+async def test_ble_reconnects_deliver_each_event_once(disconnect_error):
+    """Regression test for #23: N BLE reconnects must not multiply events.
+
+    Also checks every replaced connection was closed, so its BleakClient (and
+    its D-Bus connection on Linux) is released instead of leaking. If closing
+    fails, the stale connection's events must still be ignored.
+    """
+    air = FakeAir()
+
+    def factory(*args, **kwargs):
+        connection = FakeBleConnection(air, disconnect_error=disconnect_error)
+        air.connections.append(connection)
+        return connection
+
+    reconnects = 3
+    with patch("meshcore_proxy.proxy.BLEConnection", side_effect=factory):
+        proxy = MeshCoreProxy(
+            ble_address="AA:BB:CC:DD:EE:FF",
+            event_log_level=EventLogLevel.OFF,
+            tcp_port=5030 if disconnect_error is None else 5031,
+        )
+        proxy_task = asyncio.create_task(proxy.run())
+        try:
+            await _wait_for(lambda: proxy._radio_connected)
+
+            for n in range(reconnects):
+                await air.connections[-1].report_write_timeout()
+                assert not proxy._radio_connected
+                await _wait_for(
+                    lambda n=n: proxy._radio_connected and len(air.connections) == n + 2
+                )
+
+            reader, writer = await asyncio.open_connection("127.0.0.1", proxy.tcp_port)
+            await _wait_for(lambda: len(proxy._clients) == 1)
+
+            battery = b"\x0c\xb7\x10"
+            await air.emit(battery)
+            frames = await _read_frames(reader)
+            assert frames == [battery], f"expected one delivery, got {len(frames)}"
+
+            writer.close()
+            await writer.wait_closed()
+
+            assert len(air.connections) == reconnects + 1
+            for old in air.connections[:-1]:
+                assert old.disconnect_calls == 1, "replaced connection was not closed"
+            if disconnect_error is None:
+                assert air.live() == [air.connections[-1]]
+        finally:
+            proxy_task.cancel()
+            try:
+                await proxy_task
+            except asyncio.CancelledError:
+                pass
+
+    # Shutdown closes the last connection too.
+    assert air.connections[-1].disconnect_calls == 1
