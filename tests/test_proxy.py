@@ -2,7 +2,13 @@ import asyncio
 from unittest.mock import patch
 
 import pytest
-from meshcore_proxy.proxy import EventLogLevel, MeshCoreProxy, TCPClient
+from meshcore_proxy.proxy import (
+    CommandKind,
+    EventLogLevel,
+    MeshCoreProxy,
+    QueuedCommand,
+    TCPClient,
+)
 
 
 class MockRadio:
@@ -13,6 +19,8 @@ class MockRadio:
         self.on_disconnect = None
         self.on_receive = None
         self.send_buffer = []
+        # Optional function giving the radio's reply frame for a command
+        self.reply = None
 
     async def connect(self):
         self.connect_attempts += 1
@@ -32,6 +40,8 @@ class MockRadio:
         if not self.is_connected:
             raise ConnectionError("Not connected")
         self.send_buffer.append(data)
+        if self.reply and self.on_receive:
+            asyncio.get_running_loop().create_task(self.on_receive(self.reply(data)))
 
     def set_disconnect_callback(self, handler):
         self.on_disconnect = handler
@@ -142,6 +152,7 @@ async def test_commands_serialized_through_queue(mock_serial_connection):
     and arrive at the radio one at a time in FIFO order.
     """
     mock_radio = MockRadio(connect_fails=0)
+    mock_radio.reply = lambda data: b"\x00"  # OK
     mock_serial_connection.return_value = mock_radio
 
     proxy = MeshCoreProxy(
@@ -159,9 +170,8 @@ async def test_commands_serialized_through_queue(mock_serial_connection):
     payload_b = b"\x14"  # CMD_GET_BATTERY
     payload_c = b"\x05"  # CMD_GET_TIME
 
-    await proxy._command_queue.put(payload_a)
-    await proxy._command_queue.put(payload_b)
-    await proxy._command_queue.put(payload_c)
+    for payload in (payload_a, payload_b, payload_c):
+        await proxy._command_queue.put(QueuedCommand(CommandKind.RADIO, None, payload))
 
     # Give the worker time to process
     await asyncio.sleep(0.5)
@@ -248,7 +258,7 @@ async def test_commands_dropped_when_radio_disconnected(mock_serial_connection):
     send_count_before = len(mock_radio.send_buffer)
 
     # Enqueue a command while disconnected
-    await proxy._command_queue.put(b"\x01")
+    await proxy._command_queue.put(QueuedCommand(CommandKind.RADIO, None, b"\x01"))
 
     # Give the worker time to process
     await asyncio.sleep(0.5)
