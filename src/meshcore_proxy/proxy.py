@@ -7,7 +7,7 @@ import os
 import sys
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from .channel_virtualizer import ChannelSlotAllocator
 from .decoder import decode_command, decode_response, format_decoded
@@ -114,6 +114,10 @@ class MeshCoreProxy:
     Connects to a MeshCore radio via Serial or BLE and exposes it
     to remote clients via TCP.
     """
+
+    # Upper bound on waiting for a previous radio connection to close
+    # before a reconnect attempt goes ahead anyway.
+    RADIO_DISPOSE_TIMEOUT = 15.0
 
     def __init__(
         self,
@@ -398,8 +402,36 @@ class MeshCoreProxy:
         finally:
             await self._remove_client(addr)
 
+    async def _dispose_radio_connection(self) -> None:
+        """
+        Close the current radio connection, if any, and forget it.
+
+        A transport can report a disconnect (for example ``ble_write_timeout``)
+        while its underlying link is still up. If that connection is not closed
+        before a new one is made, its notification handler keeps delivering
+        every radio event alongside the new connection's (duplicated events,
+        one extra copy per reconnect) and, with BLE on Linux, the BleakClient
+        keeps its system D-Bus connection open until the per-user limit is hit.
+        """
+        connection = self._radio_connection
+        if connection is None:
+            return
+        # Forget the connection first: the reader and disconnect callbacks it
+        # was given check identity against self._radio_connection, so anything
+        # it still delivers from here on is ignored.
+        self._radio_connection = None
+        try:
+            await asyncio.wait_for(connection.disconnect(), timeout=self.RADIO_DISPOSE_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Error closing previous radio connection: {e!r}")
+
     async def _connect_radio(self) -> None:
         """Connect to the MeshCore radio."""
+        # Never leave an earlier connection alive behind a new one (#23).
+        await self._dispose_radio_connection()
+
         if self.serial_port:
             logger.info(f"Connecting to radio via serial: {self.serial_port}")
             self._radio_connection = SerialConnection(
@@ -417,23 +449,38 @@ class MeshCoreProxy:
         else:
             raise ValueError("No connection method specified")
 
-        # Create a reader adapter that forwards to our handler
+        connection = self._radio_connection
+
+        # Callbacks are bound to this connection: once it has been replaced or
+        # disposed, late data and disconnect reports from it are dropped.
         class ReaderAdapter:
-            def __init__(self, handler: Callable):
-                self._handler = handler
+            def __init__(self, proxy: "MeshCoreProxy"):
+                self._proxy = proxy
 
             async def handle_rx(self, data: bytes) -> None:
-                await self._handler(data)
+                if self._proxy._radio_connection is not connection:
+                    return
+                await self._proxy._handle_radio_rx(data)
 
-        self._radio_connection.set_reader(ReaderAdapter(self._handle_radio_rx))
+        async def on_disconnect(reason: str | None = None) -> None:
+            if self._radio_connection is not connection:
+                return
+            await self._handle_radio_disconnect(reason)
 
-        # Set disconnect callback - both SerialConnection and BLEConnection use set_disconnect_callback
-        self._radio_connection.set_disconnect_callback(self._handle_radio_disconnect)
+        connection.set_reader(ReaderAdapter(self))
+
+        # Both SerialConnection and BLEConnection use set_disconnect_callback
+        connection.set_disconnect_callback(on_disconnect)
 
         # Connect
-        result = await self._radio_connection.connect()
-        if result is None:
-            raise ConnectionError("Failed to connect to radio")
+        try:
+            result = await connection.connect()
+            if result is None:
+                raise ConnectionError("Failed to connect to radio")
+        except BaseException:
+            # Release whatever the failed attempt opened before retrying.
+            await self._dispose_radio_connection()
+            raise
 
         logger.info(f"Connected to radio: {result}")
         self._radio_connected = True
@@ -518,8 +565,7 @@ class MeshCoreProxy:
             self._tcp_server.close()
             await self._tcp_server.wait_closed()
 
-        # Disconnect radio
-        if self._radio_connection and self._radio_connected:
-            await self._radio_connection.disconnect()
-        
+        # Disconnect radio (also when it already reported a disconnect: the
+        # transport may still hold a link or a D-Bus connection)
         self._radio_connected = False
+        await self._dispose_radio_connection()
