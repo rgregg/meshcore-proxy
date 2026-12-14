@@ -16,6 +16,16 @@ CMD_GET_CHANNEL = 0x1F
 RESP_CHANNEL_INFO = 0x12
 RESP_CHANNEL_MSG_RECV = 0x08
 RESP_CHANNEL_MSG_RECV_V3 = 0x11
+RESP_CHANNEL_DATA_RECV = 0x1B
+
+# Offset of the channel index in each response that carries one. V3 message
+# frames (and channel data) put SNR and two reserved bytes before it.
+RESPONSE_CHANNEL_IDX_OFFSETS = {
+    RESP_CHANNEL_INFO: 1,
+    RESP_CHANNEL_MSG_RECV: 1,
+    RESP_CHANNEL_MSG_RECV_V3: 4,
+    RESP_CHANNEL_DATA_RECV: 4,
+}
 
 
 @dataclass
@@ -150,12 +160,10 @@ class ChannelSlotAllocator:
         if not payload:
             return payload
 
-        resp_type = payload[0]
-
-        if resp_type in (RESP_CHANNEL_INFO, RESP_CHANNEL_MSG_RECV, RESP_CHANNEL_MSG_RECV_V3):
-            return self._rewrite_response_channel_idx(client_addr, payload, idx_offset=1)
-        else:
+        idx_offset = RESPONSE_CHANNEL_IDX_OFFSETS.get(payload[0])
+        if idx_offset is None:
             return payload
+        return self._rewrite_response_channel_idx(client_addr, payload, idx_offset=idx_offset)
 
     def _rewrite_response_channel_idx(
         self, client_addr: tuple, payload: bytes, idx_offset: int

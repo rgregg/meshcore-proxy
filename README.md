@@ -92,6 +92,15 @@ Once the proxy is running, connect clients to `localhost:5000`:
 meshcore-cli --tcp localhost:5000
 ```
 
+### Multiple Clients
+
+Several clients (for example the MeshCore app, Home Assistant and a bot) can share one radio at the same time:
+
+- **Every client gets every incoming message.** The radio keeps a single message queue, so the proxy drains it itself when the radio announces new messages, keeps a separate queue for each connected client, and answers each client's message sync from that client's own queue.
+- **Replies go only to the client that asked.** Commands are sent to the radio one at a time, and the proxy routes each reply (including multi-frame replies such as the contact list) back to the client that sent the command. Pushes such as adverts and acks still go to every client.
+- Messages that arrive while no client is connected stay on the radio until a client syncs.
+- A client only sees messages that arrive while it is connected; the proxy does not replay older ones. Messages you send from one client are not shown in the others.
+
 ## Usage
 
 ```

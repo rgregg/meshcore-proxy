@@ -5,7 +5,8 @@ import json
 import logging
 import os
 import sys
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
@@ -92,6 +93,35 @@ COMMAND_TYPE_NAMES = {
 }
 
 
+# Command codes the proxy handles itself (client -> radio)
+CMD_GET_CONTACTS = 0x04
+CMD_SYNC_NEXT_MESSAGE = 0x0A
+CMD_REBOOT = 0x13
+CMD_SEND_TELEMETRY_REQ = 0x27
+
+# Response codes (radio -> client)
+RESP_OK = 0x00
+RESP_ERR = 0x01
+RESP_END_OF_CONTACTS = 0x04
+RESP_NO_MORE_MSGS = 0x0A
+
+# Frames the radio returns from CMD_SYNC_NEXT_MESSAGE when it has a message
+MESSAGE_RESPONSE_CODES = frozenset(
+    {
+        0x07,  # CONTACT_MSG_RECV
+        0x08,  # CHANNEL_MSG_RECV
+        0x10,  # CONTACT_MSG_RECV_V3
+        0x11,  # CHANNEL_MSG_RECV_V3
+        0x1B,  # CHANNEL_DATA_RECV
+    }
+)
+
+# Codes at or above this value are unsolicited push notifications
+PUSH_CODE_MIN = 0x80
+PUSH_MESSAGES_WAITING = 0x83
+PUSH_TELEMETRY_RESPONSE = 0x8B
+
+
 @dataclass
 class TCPClient:
     """Represents a connected TCP client."""
@@ -106,6 +136,63 @@ class TCPClient:
     header: bytes = b""
     inframe: bytes = b""
 
+    # Messages drained from the radio, waiting for this client's
+    # CMD_SYNC_NEXT_MESSAGE (already rewritten for this client's channels)
+    messages: deque = field(default_factory=deque)
+
+
+class CommandKind(Enum):
+    """What the command queue worker does with a queued item."""
+
+    RADIO = "radio"  # send to the radio and route its reply to the sender
+    SYNC = "sync"  # CMD_SYNC_NEXT_MESSAGE, answered from the sender's queue
+    LOCAL_REPLY = "local_reply"  # answer the sender with a fixed frame
+    DRAIN = "drain"  # pull every waiting message off the radio
+
+
+@dataclass
+class QueuedCommand:
+    """An item on the FIFO command queue."""
+
+    kind: CommandKind
+    addr: Optional[tuple] = None  # sending client; None for the proxy itself
+    payload: bytes = b""
+
+
+@dataclass
+class InFlightCommand:
+    """The command currently awaiting its reply from the radio."""
+
+    owner: Optional[tuple]  # client to route replies to; None for the proxy
+    payload: bytes
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    activity: asyncio.Event = field(default_factory=asyncio.Event)
+    response: Optional[bytes] = None  # last reply frame (proxy-owned commands)
+
+    @property
+    def command(self) -> int:
+        return self.payload[0] if self.payload else -1
+
+    def is_reply(self, frame: bytes) -> bool:
+        """Is this radio frame part of the reply to this command?"""
+        code = frame[0]
+        if code < PUSH_CODE_MIN:
+            return True
+        # A 'self' telemetry request (no contact key) is answered with the
+        # push code rather than a response code.
+        return (
+            code == PUSH_TELEMETRY_RESPONSE
+            and self.command == CMD_SEND_TELEMETRY_REQ
+            and len(self.payload) == 4
+        )
+
+    def is_final(self, frame: bytes) -> bool:
+        """Is this reply frame the last one for this command?"""
+        if self.command == CMD_GET_CONTACTS:
+            # CONTACTS_START, CONTACT..., END_OF_CONTACTS (or ERR if busy)
+            return frame[0] in (RESP_END_OF_CONTACTS, RESP_ERR)
+        return True
+
 
 class MeshCoreProxy:
     """
@@ -118,6 +205,18 @@ class MeshCoreProxy:
     # Upper bound on waiting for a previous radio connection to close
     # before a reconnect attempt goes ahead anyway.
     RADIO_DISPOSE_TIMEOUT = 15.0
+
+    # How long to wait for the radio to answer a command (or to send the
+    # next frame of a multi-frame reply) before giving up on it.
+    RESPONSE_TIMEOUT = 10.0
+
+    # Upper bound on messages pulled from the radio in one drain; the
+    # firmware's own offline queue is much smaller than this.
+    MAX_DRAIN_MESSAGES = 256
+
+    # Messages kept per client before the oldest are dropped, so a client
+    # that never syncs cannot grow the proxy's memory without bound.
+    MAX_CLIENT_MESSAGES = 512
 
     def __init__(
         self,
@@ -154,6 +253,15 @@ class MeshCoreProxy:
         self._command_queue: asyncio.Queue = asyncio.Queue(maxsize=100)
         self._queue_worker_task: Optional[asyncio.Task] = None
 
+        # Reply routing: the radio command awaiting its reply, if any
+        self._in_flight: Optional[InFlightCommand] = None
+        # Message draining: whether a drain is on the queue already, whether
+        # one could not be queued (queue full), and whether the radio may
+        # still hold messages the proxy has not pulled
+        self._drain_queued = False
+        self._drain_deferred = False
+        self._radio_may_have_messages = True
+
     async def _handle_radio_disconnect(self, reason: Optional[str] = None) -> None:
         """Handle radio disconnection."""
         if self._radio_connected:
@@ -162,6 +270,11 @@ class MeshCoreProxy:
                 logger.warning("Radio disconnected: %s", reason)
             else:
                 logger.warning("Radio disconnected.")
+        # Nothing more will arrive for the command in flight; release it.
+        in_flight = self._in_flight
+        if in_flight is not None:
+            in_flight.done.set()
+            in_flight.activity.set()
 
     def _log_event(
         self,
@@ -217,36 +330,96 @@ class MeshCoreProxy:
         size = len(payload)
         return b"\x3e" + size.to_bytes(2, byteorder="little") + payload
 
+    async def _write_to_client(self, client: TCPClient, payload: bytes) -> bool:
+        """Frame and write a payload to one client. Returns False on failure."""
+        try:
+            client.writer.write(self._frame_payload(payload))
+            await client.writer.drain()
+            return True
+        except Exception as e:
+            logger.warning(f"Failed to forward to client {client.addr}: {e}")
+            return False
+
+    def _rewrite_for_client(self, addr: tuple, payload: bytes) -> bytes:
+        """Rewrite channel indices for a client if virtualization is enabled."""
+        if self._channel_allocator:
+            return self._channel_allocator.process_incoming(addr, payload)
+        return payload
+
+    async def _send_to_client(self, addr: tuple, payload: bytes, rewrite: bool = True) -> None:
+        """Send a payload to a single client, dropping it if it has gone."""
+        client = self._clients.get(addr)
+        if client is None:
+            return
+        if rewrite:
+            payload = self._rewrite_for_client(addr, payload)
+        if not await self._write_to_client(client, payload):
+            await self._remove_client(addr)
+
+    async def _broadcast(self, payload: bytes) -> None:
+        """Send a payload to every connected client."""
+        disconnected = []
+        for addr, client in list(self._clients.items()):
+            if not await self._write_to_client(client, self._rewrite_for_client(addr, payload)):
+                disconnected.append(addr)
+        for addr in disconnected:
+            await self._remove_client(addr)
+
     async def _handle_radio_rx(self, payload: bytes) -> None:
-        """Handle data received from the radio - forward to all TCP clients."""
+        """
+        Handle a frame from the radio.
+
+        Replies to a command go only to the client that sent it; pushes go to
+        every client, except MESSAGES_WAITING, which makes the proxy drain the
+        radio's message queue itself.
+        """
         if not self._radio_connected or not payload:
             return
 
         # Log the event
-        packet_type = payload[0] if payload else 0
+        packet_type = payload[0]
         self._log_event("FROM_RADIO", packet_type, payload)
 
-        # Frame and forward to all TCP clients
-        disconnected = []
+        in_flight = self._in_flight
+        if in_flight is not None and not in_flight.done.is_set() and in_flight.is_reply(payload):
+            if in_flight.owner is None:
+                in_flight.response = payload
+            elif in_flight.owner in self._clients:
+                await self._send_to_client(in_flight.owner, payload)
+            else:
+                logger.debug(
+                    f"Dropping reply to disconnected client {in_flight.owner}: "
+                    f"0x{packet_type:02x}"
+                )
+            if in_flight.is_final(payload):
+                in_flight.done.set()
+            in_flight.activity.set()
+            return
 
-        for addr, client in self._clients.items():
-            try:
-                # Rewrite channel indices per-client if virtualization enabled
-                client_payload = payload
-                if self._channel_allocator:
-                    client_payload = self._channel_allocator.process_incoming(
-                        addr, payload
-                    )
-                framed = self._frame_payload(client_payload)
-                client.writer.write(framed)
-                await client.writer.drain()
-            except Exception as e:
-                logger.warning(f"Failed to forward to client {addr}: {e}")
-                disconnected.append(addr)
+        if packet_type == PUSH_MESSAGES_WAITING:
+            self._radio_may_have_messages = True
+            self._request_drain()
+            return
 
-        # Clean up disconnected clients
-        for addr in disconnected:
-            await self._remove_client(addr)
+        if packet_type < PUSH_CODE_MIN:
+            logger.debug(
+                f"Response 0x{packet_type:02x} with no command in flight; "
+                "forwarding to all clients"
+            )
+        await self._broadcast(payload)
+
+    def _request_drain(self) -> None:
+        """Queue a drain of the radio's message queue (at most one at a time)."""
+        if not self._clients or self._drain_queued:
+            # With no clients, messages stay on the radio until one syncs.
+            return
+        try:
+            self._command_queue.put_nowait(QueuedCommand(CommandKind.DRAIN))
+            self._drain_queued = True
+        except asyncio.QueueFull:
+            # Must not block the radio reader; the worker picks this up
+            # after its current command.
+            self._drain_deferred = True
 
     async def _send_to_radio(self, payload: bytes) -> None:
         """Send a payload to the radio."""
@@ -268,28 +441,138 @@ class MeshCoreProxy:
             logger.error(f"Failed to send to radio: {e}")
             await self._handle_radio_disconnect()
 
-    async def _run_command_queue(self) -> None:
-        """Worker that pulls commands from the queue and sends them to the radio."""
-        while True:
-            payload = await self._command_queue.get()
-            try:
-                if not self._radio_connected:
+    async def _transact(self, owner: Optional[tuple], payload: bytes) -> InFlightCommand:
+        """
+        Send a command to the radio and wait for its complete reply.
+
+        Reply frames are routed to ``owner`` by _handle_radio_rx as they
+        arrive (or kept on the returned object when the proxy is the owner).
+        """
+        in_flight = InFlightCommand(owner=owner, payload=payload)
+        if payload and payload[0] == CMD_REBOOT:
+            # The radio reboots without replying.
+            await self._send_to_radio(payload)
+            return in_flight
+
+        self._in_flight = in_flight
+        try:
+            await self._send_to_radio(payload)
+            while not in_flight.done.is_set():
+                in_flight.activity.clear()
+                try:
+                    await asyncio.wait_for(in_flight.activity.wait(), self.RESPONSE_TIMEOUT)
+                except asyncio.TimeoutError:
+                    name = COMMAND_TYPE_NAMES.get(in_flight.command, f"0x{in_flight.command:02x}")
                     logger.warning(
-                        "Command dropped: radio not connected "
-                        f"(queue depth: {self._command_queue.qsize()})"
+                        f"No reply from radio to {name} within {self.RESPONSE_TIMEOUT}s"
                     )
-                    continue
-                logger.debug(
-                    f"Sending queued command "
-                    f"(queue depth: {self._command_queue.qsize()})"
-                )
-                await self._send_to_radio(payload)
+                    break
+        finally:
+            self._in_flight = None
+        return in_flight
+
+    def _fan_out_message(self, payload: bytes) -> set:
+        """Append a message drained from the radio to every client's queue."""
+        received = set()
+        for addr, client in self._clients.items():
+            if len(client.messages) >= self.MAX_CLIENT_MESSAGES:
+                client.messages.popleft()
+                logger.warning(f"Message queue full for client {addr}; dropped oldest message")
+            client.messages.append(self._rewrite_for_client(addr, payload))
+            received.add(addr)
+        return received
+
+    async def _drain_radio(self) -> set:
+        """
+        Pull every waiting message off the radio into the client queues.
+
+        Returns the clients that were given at least one new message.
+        """
+        received: set = set()
+        sync = bytes([CMD_SYNC_NEXT_MESSAGE])
+        for _ in range(self.MAX_DRAIN_MESSAGES):
+            if not self._radio_connected:
+                break
+            reply = (await self._transact(None, sync)).response
+            if reply is None:
+                break  # timed out or the radio went away
+            if reply[0] in MESSAGE_RESPONSE_CODES:
+                received |= self._fan_out_message(reply)
+                continue
+            if reply[0] == RESP_NO_MORE_MSGS:
+                self._radio_may_have_messages = False
+            else:
+                logger.warning(f"Unexpected reply 0x{reply[0]:02x} to message sync")
+            break
+        return received
+
+    async def _notify_messages_waiting(self, addrs, exclude: Optional[tuple] = None) -> None:
+        """Send a MESSAGES_WAITING push to clients that have new messages."""
+        for addr in list(addrs):
+            if addr != exclude:
+                await self._send_to_client(addr, bytes([PUSH_MESSAGES_WAITING]), rewrite=False)
+
+    async def _answer_sync(self, addr: tuple) -> None:
+        """Answer a client's CMD_SYNC_NEXT_MESSAGE from its own queue."""
+        client = self._clients.get(addr)
+        if client is None:
+            return
+        if not client.messages and self._radio_connected and self._radio_may_have_messages:
+            # The radio may hold messages that arrived before this client
+            # connected, or before the proxy did: pull them now. Everyone
+            # else gets a MESSAGES_WAITING; this client is already syncing.
+            received = await self._drain_radio()
+            await self._notify_messages_waiting(received, exclude=addr)
+        if client.messages:
+            await self._send_to_client(addr, client.messages.popleft(), rewrite=False)
+        else:
+            await self._send_to_client(addr, bytes([RESP_NO_MORE_MSGS]), rewrite=False)
+
+    async def _process_command(self, item: QueuedCommand) -> None:
+        """Carry out one item from the command queue."""
+        if item.kind == CommandKind.DRAIN:
+            self._drain_queued = False
+            if self._radio_connected:
+                await self._notify_messages_waiting(await self._drain_radio())
+            return
+
+        if item.addr is not None and item.addr not in self._clients:
+            logger.debug(f"Skipping command from disconnected client {item.addr}")
+            return
+
+        if item.kind == CommandKind.SYNC:
+            await self._answer_sync(item.addr)
+        elif item.kind == CommandKind.LOCAL_REPLY:
+            await self._send_to_client(item.addr, item.payload, rewrite=False)
+        elif not self._radio_connected:
+            logger.warning(
+                "Command dropped: radio not connected "
+                f"(queue depth: {self._command_queue.qsize()})"
+            )
+        else:
+            logger.debug(f"Sending queued command (queue depth: {self._command_queue.qsize()})")
+            await self._transact(item.addr, item.payload)
+
+    async def _run_command_queue(self) -> None:
+        """
+        Worker that runs queued commands one at a time.
+
+        Each radio command is held until its full reply has arrived (or timed
+        out), so every reply can be routed to the client that asked for it.
+        """
+        while True:
+            item = await self._command_queue.get()
+            try:
+                await self._process_command(item)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 logger.error(f"Queue worker error: {e}")
             finally:
                 self._command_queue.task_done()
+            if self._drain_deferred:
+                self._drain_deferred = False
+                self._request_drain()
 
     def _parse_tcp_frame(self, client: TCPClient, data: bytes) -> list[bytes]:
         """
@@ -340,6 +623,22 @@ class MeshCoreProxy:
 
         return payloads
 
+    def _queue_item_for(self, addr: tuple, payload: bytes) -> QueuedCommand:
+        """Turn a command from a client into a command queue item."""
+        if payload and payload[0] == CMD_SYNC_NEXT_MESSAGE:
+            return QueuedCommand(CommandKind.SYNC, addr, payload)
+
+        # Apply channel virtualization if enabled
+        if self._channel_allocator:
+            rewritten = self._channel_allocator.process_outgoing(addr, payload)
+            if rewritten is None:
+                # The channel is already on the radio: confirm it ourselves.
+                logger.debug(f"SET_CHANNEL from {addr} suppressed (dedup hit)")
+                return QueuedCommand(CommandKind.LOCAL_REPLY, addr, bytes([RESP_OK]))
+            payload = rewritten
+
+        return QueuedCommand(CommandKind.RADIO, addr, payload)
+
     async def _remove_client(self, addr: tuple) -> None:
         """Remove a client and close its connection."""
         if addr in self._clients:
@@ -376,22 +675,11 @@ class MeshCoreProxy:
 
                 # Enqueue each complete payload for serialized sending
                 for payload in payloads:
-                    # Apply channel virtualization if enabled
-                    if self._channel_allocator:
-                        payload = self._channel_allocator.process_outgoing(
-                            addr, payload
-                        )
-                        if payload is None:
-                            logger.debug(
-                                f"SET_CHANNEL from {addr} suppressed (dedup hit)"
-                            )
-                            continue
-
+                    await self._command_queue.put(self._queue_item_for(addr, payload))
                     logger.debug(
                         f"Command enqueued from {addr} "
                         f"(queue depth: {self._command_queue.qsize()})"
                     )
-                    await self._command_queue.put(payload)
 
         except asyncio.CancelledError:
             pass
@@ -483,6 +771,8 @@ class MeshCoreProxy:
             raise
 
         logger.info(f"Connected to radio: {result}")
+        # Messages may have queued up on the radio while we were away.
+        self._radio_may_have_messages = True
         self._radio_connected = True
 
     async def _start_tcp_server(self) -> None:
