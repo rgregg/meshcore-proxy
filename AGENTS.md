@@ -2,11 +2,11 @@
 
 ## Project Overview
 
-This project builds a **TCP proxy** that enables a locally-connected MeshCore companion radio (via USB Serial or BLE) to be accessed by remote clients over a TCP network connection.
+This project builds a **TCP proxy** that enables a locally-connected MeshCore companion radio (via USB Serial or BLE, or a WiFi companion radio over TCP) to be accessed by remote clients over a TCP network connection.
 
 ### Goals
 
-- Connect to a MeshCore companion radio via USB Serial or Bluetooth Low Energy (BLE)
+- Connect to a MeshCore companion radio via USB Serial, Bluetooth Low Energy (BLE) or TCP (WiFi companion firmware)
 - Expose that radio to remote clients via TCP
 - **Decode and log events** - Display human-readable logs of all events sent to/received from the radio
 - Maintain compatibility with existing MeshCore clients:
@@ -42,7 +42,7 @@ Python is the correct choice for this project because:
 ## Architecture
 
 ```
-┌─────────────────┐     USB/BLE      ┌──────────────────┐
+┌─────────────────┐  USB/BLE/WiFi    ┌──────────────────┐
 │  MeshCore Radio │ ◄──────────────► │  meshcore-proxy  │
 │  (Companion FW) │                  │                  │
 └─────────────────┘                  │  ┌────────────┐  │

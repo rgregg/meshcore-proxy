@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import socket
 import sys
 from collections import deque
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ logger = logging.getLogger(__name__)
 try:
     from meshcore.serial_cx import SerialConnection
     from meshcore.ble_cx import BLEConnection
+    from meshcore.tcp_cx import TCPConnection
     from meshcore.packets import PacketType
 except ImportError:
     # Fall back to submodule path for development
@@ -28,6 +30,7 @@ except ImportError:
     sys.path.insert(0, os.path.abspath(submodule_path))
     from meshcore.serial_cx import SerialConnection
     from meshcore.ble_cx import BLEConnection
+    from meshcore.tcp_cx import TCPConnection
     from meshcore.packets import PacketType
 
 
@@ -198,9 +201,24 @@ class MeshCoreProxy:
     """
     TCP proxy for MeshCore companion radios.
 
-    Connects to a MeshCore radio via Serial or BLE and exposes it
-    to remote clients via TCP.
+    Connects to a MeshCore radio via Serial, BLE or TCP (WiFi companion
+    firmware) and exposes it to remote clients via TCP.
     """
+
+    # Port the MeshCore WiFi companion firmware listens on by default.
+    DEFAULT_RADIO_TCP_PORT = 5000
+
+    # Upper bound on opening a TCP connection to the radio; without it an
+    # unreachable host waits out the OS connect timeout (minutes).
+    RADIO_TCP_CONNECT_TIMEOUT = 10.0
+
+    # TCP keepalive for the radio link, so a radio that drops off WiFi
+    # without closing the socket is noticed even when no client is sending:
+    # first probe after this many idle seconds, then every interval, giving
+    # up after count unanswered probes.
+    RADIO_TCP_KEEPALIVE_IDLE = 30
+    RADIO_TCP_KEEPALIVE_INTERVAL = 10
+    RADIO_TCP_KEEPALIVE_COUNT = 3
 
     # Upper bound on waiting for a previous radio connection to close
     # before a reconnect attempt goes ahead anyway.
@@ -224,6 +242,8 @@ class MeshCoreProxy:
         ble_address: Optional[str] = None,
         baud_rate: int = 115200,
         ble_pin: str = "123456",
+        tcp_radio_host: Optional[str] = None,
+        tcp_radio_port: Optional[int] = None,
         tcp_host: str = "0.0.0.0",
         tcp_port: int = 5000,
         event_log_level: EventLogLevel = EventLogLevel.OFF,
@@ -234,6 +254,8 @@ class MeshCoreProxy:
         self.ble_address = ble_address
         self.baud_rate = baud_rate
         self.ble_pin = ble_pin
+        self.tcp_radio_host = tcp_radio_host
+        self.tcp_radio_port = tcp_radio_port or self.DEFAULT_RADIO_TCP_PORT
         self.tcp_host = tcp_host
         self.tcp_port = tcp_port
         self.event_log_level = event_log_level
@@ -244,7 +266,9 @@ class MeshCoreProxy:
             self._channel_allocator = ChannelSlotAllocator()
             logger.info("Channel slot virtualization enabled")
 
-        self._radio_connection: Optional[SerialConnection | BLEConnection] = None
+        self._radio_connection: Optional[
+            SerialConnection | BLEConnection | TCPConnection
+        ] = None
         self._tcp_server: Optional[asyncio.Server] = None
         self._clients: dict[tuple, TCPClient] = {}
         self._is_ble = False
@@ -432,11 +456,8 @@ class MeshCoreProxy:
             packet_type = payload[0] if payload else 0
             self._log_event("TO_RADIO", packet_type, payload)
 
-            # BLE sends raw payload, Serial/TCP adds framing
-            if self._is_ble:
-                await self._radio_connection.send(payload)
-            else:
-                await self._radio_connection.send(payload)
+            # Each connection type adds its own framing (if any)
+            await self._radio_connection.send(payload)
         except Exception as e:
             logger.error(f"Failed to send to radio: {e}")
             await self._handle_radio_disconnect()
@@ -720,6 +741,8 @@ class MeshCoreProxy:
         # Never leave an earlier connection alive behind a new one (#23).
         await self._dispose_radio_connection()
 
+        is_tcp = False
+
         if self.serial_port:
             logger.info(f"Connecting to radio via serial: {self.serial_port}")
             self._radio_connection = SerialConnection(
@@ -734,6 +757,11 @@ class MeshCoreProxy:
                 pin=self.ble_pin if self.ble_pin else None,
             )
             self._is_ble = True
+        elif self.tcp_radio_host:
+            logger.info(f"Connecting to radio via TCP: {self._radio_tcp_target()}")
+            self._radio_connection = TCPConnection(self.tcp_radio_host, self.tcp_radio_port)
+            self._is_ble = False
+            is_tcp = True
         else:
             raise ValueError("No connection method specified")
 
@@ -757,12 +785,18 @@ class MeshCoreProxy:
 
         connection.set_reader(ReaderAdapter(self))
 
-        # Both SerialConnection and BLEConnection use set_disconnect_callback
+        # Serial, BLE and TCP connections all use set_disconnect_callback
         connection.set_disconnect_callback(on_disconnect)
 
         # Connect
         try:
-            result = await connection.connect()
+            if is_tcp:
+                result = await asyncio.wait_for(
+                    connection.connect(), timeout=self.RADIO_TCP_CONNECT_TIMEOUT
+                )
+                self._enable_tcp_keepalive(connection)
+            else:
+                result = await connection.connect()
             if result is None:
                 raise ConnectionError("Failed to connect to radio")
         except BaseException:
@@ -774,6 +808,31 @@ class MeshCoreProxy:
         # Messages may have queued up on the radio while we were away.
         self._radio_may_have_messages = True
         self._radio_connected = True
+
+    def _radio_tcp_target(self) -> str:
+        host = self.tcp_radio_host or ""
+        if ":" in host:  # IPv6 literal
+            host = f"[{host}]"
+        return f"{host}:{self.tcp_radio_port}"
+
+    def _enable_tcp_keepalive(self, connection: "TCPConnection") -> None:
+        """Turn on TCP keepalive for the radio socket, where supported."""
+        transport = getattr(connection, "transport", None)
+        sock = transport.get_extra_info("socket") if transport else None
+        if sock is None:
+            return
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for name, value in (
+                ("TCP_KEEPIDLE", self.RADIO_TCP_KEEPALIVE_IDLE),
+                ("TCP_KEEPINTVL", self.RADIO_TCP_KEEPALIVE_INTERVAL),
+                ("TCP_KEEPCNT", self.RADIO_TCP_KEEPALIVE_COUNT),
+            ):
+                option = getattr(socket, name, None)
+                if option is not None:
+                    sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        except OSError as e:
+            logger.debug(f"Could not enable TCP keepalive on radio link: {e}")
 
     async def _start_tcp_server(self) -> None:
         """Start the TCP server."""
@@ -788,8 +847,12 @@ class MeshCoreProxy:
     async def run(self) -> None:
         """Run the proxy."""
         self._is_running = True
-        conn_type = "serial" if self.serial_port else "BLE"
-        conn_target = self.serial_port or self.ble_address
+        if self.serial_port:
+            conn_type, conn_target = "serial", self.serial_port
+        elif self.ble_address:
+            conn_type, conn_target = "BLE", self.ble_address
+        else:
+            conn_type, conn_target = "TCP", self._radio_tcp_target()
         logger.info(f"Starting MeshCore Proxy ({conn_type}: {conn_target})...")
 
         await self._start_tcp_server()
