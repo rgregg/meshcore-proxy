@@ -4,10 +4,10 @@ A TCP proxy that enables remote access to a locally-connected MeshCore companion
 
 ## Overview
 
-MeshCore Proxy connects to a MeshCore radio via USB Serial or Bluetooth LE and exposes it over TCP, allowing remote clients to interact with the radio as if it were directly connected.
+MeshCore Proxy connects to a MeshCore radio via USB Serial, Bluetooth LE or TCP (WiFi companion firmware) and exposes it over TCP, allowing remote clients to interact with the radio as if it were directly connected.
 
 ```
-┌─────────────────┐     USB/BLE      ┌──────────────────┐
+┌─────────────────┐  USB/BLE/WiFi    ┌──────────────────┐
 │  MeshCore Radio │ ◄──────────────► │  meshcore-proxy  │
 │  (Companion FW) │                  │                  │
 └─────────────────┘                  │  TCP :5000       │
@@ -84,6 +84,18 @@ meshcore-proxy --ble 7921236E-065C-0C7B-C04D-7F60E849DC47
 meshcore-proxy --ble MeshCore-07BA3987
 ```
 
+### TCP (WiFi companion firmware)
+
+Radios running MeshCore's WiFi companion firmware accept the companion protocol over TCP, by default on port 5000:
+
+```bash
+meshcore-proxy --tcp 192.168.1.50          # radio port defaults to 5000
+meshcore-proxy --tcp meshcore.local:5000
+meshcore-proxy --tcp [fe80::1234]:5000     # IPv6 addresses go in brackets with a port
+```
+
+The WiFi firmware serves **one TCP connection at a time** and drops the current one when another connects. Once the proxy is connected, point every client at the proxy rather than at the radio: a client connecting to the radio directly disconnects the proxy, and the proxy's reconnect then disconnects that client.
+
 ### Connect a Client
 
 Once the proxy is running, connect clients to `localhost:5000`:
@@ -109,6 +121,7 @@ meshcore-proxy [OPTIONS]
 Connection (one required):
   --serial PORT     Serial port path (e.g., /dev/ttyUSB0)
   --ble ADDR        BLE device address (see platform notes below)
+  --tcp HOST[:PORT] Radio running WiFi companion firmware (default port: 5000)
 
 Server options:
   --host ADDR       TCP bind address (default: 0.0.0.0)
@@ -119,6 +132,9 @@ Serial options:
 
 BLE options:
   --ble-pin PIN     BLE pairing PIN (default: 123456)
+
+Each connection option can also be set with an environment variable: SERIAL_PORT,
+BLE_ADDRESS or TCP_RADIO. A connection given on the command line takes precedence.
 
 Logging options:
   --log-level LEVEL Log verbosity (default: info):
@@ -223,6 +239,18 @@ docker run -d \
   --ble 12:34:56:78:90:AB
 ```
 
+### TCP (WiFi companion firmware)
+
+No device access is needed; the container only needs to reach the radio on the network:
+
+```bash
+docker run -d \
+  --name meshcore-proxy \
+  -p 5000:5000 \
+  ghcr.io/rgregg/meshcore-proxy:latest \
+  --tcp 192.168.1.50:5000
+```
+
 ### Docker Compose
 
 ```bash
@@ -231,6 +259,9 @@ docker compose --profile serial up -d
 
 # BLE (set address in environment)
 BLE_ADDRESS=12:34:56:78:90:AB docker compose --profile ble up -d
+
+# TCP (WiFi companion firmware)
+TCP_RADIO=192.168.1.50:5000 docker compose --profile tcp up -d
 ```
 
 ### View Logs
@@ -315,16 +346,22 @@ meshcore-proxy --serial /dev/ttyUSB0 --port 5001
 - **Linux**: You may need `sudo` or add user to `bluetooth` group
 - **PIN-protected devices**: Pair at the OS level first (System Preferences on macOS, `bluetoothctl` on Linux), then the proxy will use the existing pairing
 
+### TCP radio keeps disconnecting
+
+- Make sure nothing else connects to the radio directly (an app, meshcore-cli, Home Assistant): the WiFi firmware drops the proxy whenever another client connects. Point those clients at the proxy instead.
+- The proxy reconnects on its own, retrying with a growing delay (5 seconds up to 5 minutes) while the radio is unreachable. It enables TCP keepalive on the radio link, so a radio that silently drops off WiFi is noticed within about a minute even when no client is sending.
+- If the proxy and the radio run on the same machine (for example a test setup), listen on a different port with `--port`.
+
 ### Radio not responding
 
 - Check that the radio is running companion firmware (not repeater/room server)
-- Verify the serial port/BLE address is correct
+- Verify the serial port, BLE address or TCP host and port is correct
 - Try power cycling the radio
 
 ## Requirements
 
 - Python 3.10+
-- MeshCore companion radio with USB or BLE firmware
+- MeshCore companion radio with USB, BLE or WiFi companion firmware
 
 ## Development
 

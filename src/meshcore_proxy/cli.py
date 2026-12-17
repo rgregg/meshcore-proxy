@@ -3,12 +3,65 @@
 import argparse
 import asyncio
 import functools
+import ipaddress
 import logging
 import os
 import signal
 import sys
 
 from meshcore_proxy.proxy import EventLogLevel, MeshCoreProxy
+
+# Radio connection argument -> environment variable that can supply it
+RADIO_ENV_VARS = {"serial": "SERIAL_PORT", "ble": "BLE_ADDRESS", "tcp": "TCP_RADIO"}
+
+
+def parse_host_port(value: str, default_port: int) -> tuple[str, int]:
+    """
+    Split ``HOST[:PORT]`` into host and port.
+
+    Accepts hostnames, IPv4 addresses and IPv6 addresses (bracketed when a
+    port is given: ``[fe80::1]:5000``; a bare IPv6 address uses the default
+    port). Raises ValueError for anything else.
+    """
+    value = value.strip()
+    if not value:
+        raise ValueError("empty address")
+
+    port_text: str | None = None
+    if value.startswith("["):
+        end = value.find("]")
+        if end < 0:
+            raise ValueError(f"missing ']' in {value!r}")
+        host, rest = value[1:end], value[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                raise ValueError(f"unexpected text after ']' in {value!r}")
+            port_text = rest[1:]
+        ipaddress.IPv6Address(host)  # raises ValueError if not IPv6
+    elif value.count(":") > 1:
+        host = value  # bare IPv6 address, no port
+        ipaddress.IPv6Address(host)
+    elif ":" in value:
+        host, port_text = value.split(":", 1)
+    else:
+        host = value
+
+    if not host:
+        raise ValueError(f"missing host in {value!r}")
+    if port_text is None:
+        return host, default_port
+    if not port_text.isdigit() or not 0 < int(port_text) < 65536:
+        raise ValueError(f"invalid port {port_text!r}")
+    return host, int(port_text)
+
+
+def _is_loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def parse_args() -> argparse.Namespace:
@@ -23,30 +76,41 @@ Examples:
   # Connect via BLE
   meshcore-proxy --ble 12:34:56:78:90:AB
 
+  # Connect to a WiFi companion radio over TCP (default radio port 5000)
+  meshcore-proxy --tcp 192.168.1.50
+  meshcore-proxy --tcp meshcore.local:5000
+
   # With event logging
   meshcore-proxy --serial /dev/ttyUSB0 --log-level debug
 
-  # Specify TCP port
+  # Specify the port clients connect to
   meshcore-proxy --serial /dev/ttyUSB0 --port 5000
         """,
     )
 
     # Connection type (mutually exclusive)
     # Allow env vars so docker-compose can configure without modifying command
-    conn_group = parser.add_mutually_exclusive_group(
-        required=not (os.environ.get("SERIAL_PORT") or os.environ.get("BLE_ADDRESS")),
-    )
+    radio_env = {
+        name: os.environ.get(var) for name, var in RADIO_ENV_VARS.items() if os.environ.get(var)
+    }
+    conn_group = parser.add_mutually_exclusive_group(required=not radio_env)
     conn_group.add_argument(
         "--serial",
         metavar="PORT",
-        default=os.environ.get("SERIAL_PORT"),
         help="Serial port path (e.g., /dev/ttyUSB0) [env: SERIAL_PORT]",
     )
     conn_group.add_argument(
         "--ble",
         metavar="MAC",
-        default=os.environ.get("BLE_ADDRESS"),
         help="BLE device MAC address (e.g., 12:34:56:78:90:AB) [env: BLE_ADDRESS]",
+    )
+    conn_group.add_argument(
+        "--tcp",
+        metavar="HOST[:PORT]",
+        help=(
+            "Radio running MeshCore WiFi companion firmware, reached over TCP "
+            f"(default port {MeshCoreProxy.DEFAULT_RADIO_TCP_PORT}) [env: TCP_RADIO]"
+        ),
     )
 
     # TCP server options
@@ -103,7 +167,37 @@ Examples:
         help="Virtualize channel slots for multi-client isolation [env: VIRTUALIZE_CHANNELS]",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    # A connection given on the command line wins over the environment.
+    # Otherwise use the env vars, first one set in serial, BLE, TCP order.
+    if not any(getattr(args, name) for name in RADIO_ENV_VARS) and radio_env:
+        name, value = next(iter(radio_env.items()))
+        if len(radio_env) > 1:
+            names = ", ".join(RADIO_ENV_VARS[n] for n in radio_env)
+            print(
+                f"warning: several radio env vars are set ({names}); "
+                f"using {RADIO_ENV_VARS[name]}",
+                file=sys.stderr,
+            )
+        setattr(args, name, value)
+
+    args.tcp_host = None
+    args.tcp_port = None
+    if args.tcp:
+        try:
+            args.tcp_host, args.tcp_port = parse_host_port(
+                args.tcp, MeshCoreProxy.DEFAULT_RADIO_TCP_PORT
+            )
+        except ValueError as e:
+            parser.error(f"invalid --tcp address {args.tcp!r}: {e}")
+        if _is_loopback(args.tcp_host) and args.tcp_port == args.port:
+            parser.error(
+                f"--tcp {args.tcp} points at the proxy's own port {args.port}; "
+                "use --port to listen on a different port"
+            )
+
+    return args
 
 
 async def run_with_shutdown(proxy: MeshCoreProxy) -> None:
@@ -188,6 +282,8 @@ def main() -> int:
         ble_address=args.ble,
         baud_rate=args.baud,
         ble_pin=args.ble_pin,
+        tcp_radio_host=args.tcp_host,
+        tcp_radio_port=args.tcp_port,
         tcp_host=args.host,
         tcp_port=args.port,
         event_log_level=event_log_level,
