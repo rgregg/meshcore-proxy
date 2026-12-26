@@ -1,13 +1,14 @@
 """Tests for CLI signal handling."""
 
 import asyncio
+import logging
 import os
 import signal
 from unittest.mock import patch
 
 import pytest
 
-from meshcore_proxy.cli import run_with_shutdown
+from meshcore_proxy.cli import resolve_log_levels, run_with_shutdown
 from meshcore_proxy.proxy import EventLogLevel, MeshCoreProxy
 
 # Test timing constants
@@ -114,3 +115,20 @@ async def test_sigint_triggers_graceful_shutdown(mock_serial_connection):
 
     # Verify proxy stopped cleanly
     assert not proxy._is_running
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("off", (logging.ERROR, EventLogLevel.OFF)),
+        ("error", (logging.ERROR, EventLogLevel.OFF)),
+        ("warning", (logging.WARNING, EventLogLevel.OFF)),
+        ("info", (logging.INFO, EventLogLevel.OFF)),
+        ("debug", (logging.DEBUG, EventLogLevel.SUMMARY)),
+        ("verbose", (logging.DEBUG, EventLogLevel.VERBOSE)),
+        ("DEBUG", (logging.DEBUG, EventLogLevel.SUMMARY)),
+    ],
+)
+def test_resolve_log_levels(name, expected):
+    """Event output starts at debug, since event lines are DEBUG log records."""
+    assert resolve_log_levels(name) == expected

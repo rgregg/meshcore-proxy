@@ -143,7 +143,8 @@ Examples:
 
     # Log level: controls both Python logging and event output verbosity
     # off=errors only, error=errors only, warning=warnings+errors,
-    # info=normal (default), debug=debug logging, verbose=debug + full event details
+    # info=normal (default), debug=debug logging + event summaries,
+    # verbose=debug + full event details
     parser.add_argument(
         "--log-level",
         default=os.environ.get("LOG_LEVEL", "info"),
@@ -245,12 +246,13 @@ async def run_with_shutdown(proxy: MeshCoreProxy) -> None:
             pass
 
 
-def main() -> int:
-    """Main entry point."""
-    args = parse_args()
+def resolve_log_levels(name: str) -> tuple[int, EventLogLevel]:
+    """Map the --log-level choice to a Python log level and event verbosity.
 
-    # Map unified log level to Python logging and event verbosity
-    level = args.log_level.lower()
+    Readable event lines are logged at DEBUG, so event output starts at
+    ``debug``; ``verbose`` adds the hex payloads.
+    """
+    level = name.lower()
     log_level_map = {
         "off": logging.ERROR,
         "error": logging.ERROR,
@@ -263,12 +265,18 @@ def main() -> int:
         "off": EventLogLevel.OFF,
         "error": EventLogLevel.OFF,
         "warning": EventLogLevel.OFF,
-        "info": EventLogLevel.SUMMARY,
+        "info": EventLogLevel.OFF,
         "debug": EventLogLevel.SUMMARY,
         "verbose": EventLogLevel.VERBOSE,
     }
-    log_level = log_level_map[level]
-    event_log_level = event_level_map[level]
+    return log_level_map[level], event_level_map[level]
+
+
+def main() -> int:
+    """Main entry point."""
+    args = parse_args()
+
+    log_level, event_log_level = resolve_log_levels(args.log_level)
 
     logging.basicConfig(
         level=log_level,

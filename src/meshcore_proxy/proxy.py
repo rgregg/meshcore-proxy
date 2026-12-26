@@ -34,6 +34,11 @@ except ImportError:
     from meshcore.packets import PacketType
 
 
+def _escape_line_breaks(text: str) -> str:
+    """Escape CR and LF so a decoded value can't split a log line."""
+    return text.replace("\r", "\\r").replace("\n", "\\n")
+
+
 class EventLogLevel(Enum):
     """Event logging verbosity levels."""
 
@@ -309,6 +314,8 @@ class MeshCoreProxy:
         """Log a MeshCore event based on configured verbosity."""
         if self.event_log_level == EventLogLevel.OFF:
             return
+        if not self.event_log_json and not logger.isEnabledFor(logging.DEBUG):
+            return
 
         # Get human-readable packet type name based on direction
         if direction == "TO_RADIO":
@@ -336,18 +343,24 @@ class MeshCoreProxy:
                 log_data["payload_len"] = len(payload)
             print(json.dumps(log_data), flush=True)
         else:
+            # Readable event lines go through the logger at DEBUG so they
+            # carry a [DEBUG] tag and follow --log-level like other log lines.
+            # Escape line breaks so one event stays on one log line.
+            decoded_str = _escape_line_breaks(decoded_str)
             arrow = "->" if direction == "TO_RADIO" else "<-"
             if self.event_log_level == EventLogLevel.SUMMARY:
                 if decoded_str:
-                    print(f"{arrow} {type_name}: {decoded_str}", flush=True)
+                    logger.debug("%s %s: %s", arrow, type_name, decoded_str)
                 else:
-                    print(f"{arrow} {type_name}", flush=True)
+                    logger.debug("%s %s", arrow, type_name)
             else:  # VERBOSE
                 if decoded_str:
-                    print(f"{arrow} {type_name}: {decoded_str}", flush=True)
-                    print(f"   [{len(payload)} bytes]: {payload.hex()}", flush=True)
+                    logger.debug("%s %s: %s", arrow, type_name, decoded_str)
+                    logger.debug("   [%d bytes]: %s", len(payload), payload.hex())
                 else:
-                    print(f"{arrow} {type_name} [{len(payload)} bytes]: {payload.hex()}", flush=True)
+                    logger.debug(
+                        "%s %s [%d bytes]: %s", arrow, type_name, len(payload), payload.hex()
+                    )
 
     def _frame_payload(self, payload: bytes) -> bytes:
         """Frame a payload for TCP transmission (0x3e + 2-byte size + payload)."""

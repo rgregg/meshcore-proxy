@@ -140,8 +140,8 @@ Logging options:
   --log-level LEVEL Log verbosity (default: info):
                       off, error   Errors only, no event logging
                       warning      Warnings and errors, no event logging
-                      info         Event summaries
-                      debug        Event summaries plus debug logging
+                      info         Normal logging, no event logging
+                      debug        Debug logging plus event summaries
                       verbose      Debug logging plus full event details with hex payloads
   --json            Output event logs as JSON
 ```
@@ -162,21 +162,26 @@ The proxy decodes and displays MeshCore protocol events for debugging and monito
 
 ### Summary Mode
 
-Event summaries are logged at the default `info` level:
+Event lines are written through the logger at `DEBUG`, so they carry the
+same timestamp and `[DEBUG]` tag as other log lines and follow `--log-level`.
+Event summaries start at the `debug` level; `info` and above hide them:
 
 ```bash
-meshcore-proxy --serial /dev/ttyUSB0 --log-level info
+meshcore-proxy --serial /dev/ttyUSB0 --log-level debug
 ```
 
 ```
--> CMD_APPSTART
-<- SELF_INFO
--> CMD_DEVICE_QUERY
-<- DEVICE_INFO
--> CMD_GET_CONTACTS
-<- CONTACT_START
-<- CONTACT_END
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: -> CMD_APPSTART
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: <- SELF_INFO
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: -> CMD_DEVICE_QUERY
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: <- DEVICE_INFO
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: -> CMD_GET_CONTACTS
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: <- CONTACT_START
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: <- CONTACT_END
 ```
+
+Line breaks inside decoded values are written as `\n`, so each event stays
+on one line.
 
 ### Verbose Mode
 
@@ -185,17 +190,21 @@ meshcore-proxy --serial /dev/ttyUSB0 --log-level verbose
 ```
 
 ```
--> CMD_APPSTART [13 bytes]: 01032020202020206d63636c69
-<- SELF_INFO [66 bytes]: 05011616bfac8cd412f2e401...
--> CMD_GET_BATTERY [1 bytes]: 14
-<- BATTERY [11 bytes]: 0cfc101600000064000000
+... [DEBUG] meshcore_proxy.proxy: -> CMD_APPSTART [13 bytes]: 01032020202020206d63636c69
+... [DEBUG] meshcore_proxy.proxy: <- SELF_INFO [66 bytes]: 05011616bfac8cd412f2e401...
+... [DEBUG] meshcore_proxy.proxy: -> CMD_GET_BATTERY [1 bytes]: 14
+... [DEBUG] meshcore_proxy.proxy: <- BATTERY [11 bytes]: 0cfc101600000064000000
 ```
 
 ### JSON Mode
 
 ```bash
-meshcore-proxy --serial /dev/ttyUSB0 --log-level info --json
+meshcore-proxy --serial /dev/ttyUSB0 --log-level debug --json
 ```
+
+JSON events are written to stdout as bare JSON lines, one per event, so they
+can be piped to a parser. Like the readable lines, they appear at `debug` and
+`verbose` only.
 
 ```json
 {"direction": "TO_RADIO", "packet_type": "CMD_APPSTART", "packet_type_raw": 1}

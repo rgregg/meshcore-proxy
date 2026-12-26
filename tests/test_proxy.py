@@ -1,4 +1,6 @@
 import asyncio
+import json
+import logging
 from unittest.mock import patch
 
 import pytest
@@ -565,3 +567,85 @@ async def test_ble_reconnects_deliver_each_event_once(disconnect_error):
 
     # Shutdown closes the last connection too.
     assert air.connections[-1].disconnect_calls == 1
+
+
+# Event log output (issue #28): readable lines are DEBUG log records.
+
+PROXY_LOGGER = "meshcore_proxy.proxy"
+# CMD_APPSTART with an app name that has a line break in it.
+APPSTART_PAYLOAD = b"\x01\x01" + b"\x00" * 6 + b"\nMeshCoreOpen"
+
+
+def _event_proxy(level, json_mode=False):
+    return MeshCoreProxy(
+        serial_port="/dev/ttyUSB0", event_log_level=level, event_log_json=json_mode
+    )
+
+
+def _event_records(caplog):
+    return [r for r in caplog.records if r.name == PROXY_LOGGER]
+
+
+def test_event_summary_logged_at_debug(caplog, capsys):
+    caplog.set_level(logging.DEBUG, logger=PROXY_LOGGER)
+    proxy = _event_proxy(EventLogLevel.SUMMARY)
+
+    proxy._log_event("TO_RADIO", 0x14, b"\x14")
+    proxy._log_event("FROM_RADIO", 0x0C, b"\x0c" + b"\x00" * 10)
+
+    records = _event_records(caplog)
+    assert [r.levelno for r in records] == [logging.DEBUG, logging.DEBUG]
+    assert records[0].getMessage() == "-> CMD_GET_BATTERY"
+    assert records[1].getMessage().startswith("<- BATTERY")
+    assert capsys.readouterr().out == ""
+
+
+def test_event_verbose_hex_logged_at_debug(caplog, capsys):
+    caplog.set_level(logging.DEBUG, logger=PROXY_LOGGER)
+    proxy = _event_proxy(EventLogLevel.VERBOSE)
+
+    proxy._log_event("TO_RADIO", 0x14, b"\x14")
+    proxy._log_event("TO_RADIO", 0x01, APPSTART_PAYLOAD)
+
+    records = _event_records(caplog)
+    assert all(r.levelno == logging.DEBUG for r in records)
+    messages = [r.getMessage() for r in records]
+    assert messages[0] == "-> CMD_GET_BATTERY [1 bytes]: 14"
+    assert messages[-1] == f"   [{len(APPSTART_PAYLOAD)} bytes]: {APPSTART_PAYLOAD.hex()}"
+    assert capsys.readouterr().out == ""
+
+
+def test_event_line_breaks_are_escaped(caplog):
+    caplog.set_level(logging.DEBUG, logger=PROXY_LOGGER)
+    proxy = _event_proxy(EventLogLevel.SUMMARY)
+
+    proxy._log_event("TO_RADIO", 0x01, APPSTART_PAYLOAD)
+
+    (record,) = _event_records(caplog)
+    message = record.getMessage()
+    assert "\n" not in message and "\r" not in message
+    assert "\\nMeshCoreOpen" in message
+
+
+@pytest.mark.parametrize("level", [logging.INFO, logging.WARNING, logging.ERROR])
+@pytest.mark.parametrize("event_level", [EventLogLevel.SUMMARY, EventLogLevel.VERBOSE])
+def test_event_lines_suppressed_above_debug(caplog, capsys, level, event_level):
+    caplog.set_level(level, logger=PROXY_LOGGER)
+    proxy = _event_proxy(event_level)
+
+    proxy._log_event("TO_RADIO", 0x14, b"\x14")
+    proxy._log_event("TO_RADIO", 0x01, APPSTART_PAYLOAD)
+
+    assert _event_records(caplog) == []
+    assert capsys.readouterr().out == ""
+
+
+def test_event_json_stays_on_stdout(caplog, capsys):
+    caplog.set_level(logging.INFO, logger=PROXY_LOGGER)
+    proxy = _event_proxy(EventLogLevel.SUMMARY, json_mode=True)
+
+    proxy._log_event("TO_RADIO", 0x14, b"\x14")
+
+    assert _event_records(caplog) == []
+    line = json.loads(capsys.readouterr().out)
+    assert line["packet_type"] == "CMD_GET_BATTERY"
