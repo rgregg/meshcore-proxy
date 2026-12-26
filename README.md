@@ -140,10 +140,10 @@ Logging options:
   --log-level LEVEL Log verbosity (default: info):
                       off, error   Errors only, no event logging
                       warning      Warnings and errors, no event logging
-                      info         Event summaries
-                      debug        Event summaries plus debug logging
+                      info         Normal logging, no event lines (--json events still shown)
+                      debug        Debug logging plus event summaries
                       verbose      Debug logging plus full event details with hex payloads
-  --json            Output event logs as JSON
+  --json            Output events as JSON lines on stdout (unchanged; shown from info)
 ```
 
 ### BLE Address Format by Platform
@@ -160,35 +160,58 @@ macOS uses Core Bluetooth which does not expose MAC addresses. Use the device UU
 
 The proxy decodes and displays MeshCore protocol events for debugging and monitoring.
 
+The readable event lines (`-> CMD_...` for commands sent to the radio and
+`<- ...` for replies from it) are written through the logger at `DEBUG`. They
+carry the same timestamp and `[DEBUG]` tag as other log lines and follow
+`--log-level`:
+
+| `--log-level` | Readable event lines | `--json` events |
+|---------------|----------------------|-----------------|
+| `off`, `error`, `warning` | none | none |
+| `info` (default) | none | summaries |
+| `debug` | summaries | summaries |
+| `verbose` | summaries plus hex payloads | summaries plus hex payloads |
+
+> **Changed:** earlier versions printed the readable event lines at the
+> default `info` level, with no timestamp or level tag. They now appear only
+> at `debug` (summaries) and `verbose` (hex payloads). If you relied on seeing
+> them at `info`, for example in the Docker or systemd setups below, use
+> `--log-level debug` (or `LOG_LEVEL=debug`). `--json` output is unchanged.
+
 ### Summary Mode
 
-Event summaries are logged at the default `info` level:
+Event summaries start at the `debug` level; `info` and above hide them:
 
 ```bash
-meshcore-proxy --serial /dev/ttyUSB0 --log-level info
+meshcore-proxy --serial /dev/ttyUSB0 --log-level debug
 ```
 
 ```
--> CMD_APPSTART
-<- SELF_INFO
--> CMD_DEVICE_QUERY
-<- DEVICE_INFO
--> CMD_GET_CONTACTS
-<- CONTACT_START
-<- CONTACT_END
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: -> CMD_APPSTART
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: <- SELF_INFO
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: -> CMD_DEVICE_QUERY
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: <- DEVICE_INFO
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: -> CMD_GET_CONTACTS
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: <- CONTACT_START
+2026-12-24 18:10:43 [DEBUG] meshcore_proxy.proxy: <- CONTACT_END
 ```
+
+Line breaks inside decoded values are written as `\n`, so each event stays
+on one line.
 
 ### Verbose Mode
+
+At `verbose`, each event also shows its payload size and hex bytes:
 
 ```bash
 meshcore-proxy --serial /dev/ttyUSB0 --log-level verbose
 ```
 
 ```
--> CMD_APPSTART [13 bytes]: 01032020202020206d63636c69
-<- SELF_INFO [66 bytes]: 05011616bfac8cd412f2e401...
--> CMD_GET_BATTERY [1 bytes]: 14
-<- BATTERY [11 bytes]: 0cfc101600000064000000
+... [DEBUG] meshcore_proxy.proxy: -> CMD_APPSTART [13 bytes]: 01032020202020206d63636c69
+... [DEBUG] meshcore_proxy.proxy: <- SELF_INFO [66 bytes]: 05011616bfac8cd412f2e401...
+... [DEBUG] meshcore_proxy.proxy: -> CMD_GET_BATTERY [1 bytes]: 14
+... [DEBUG] meshcore_proxy.proxy: <- BATTERY [11 bytes]: 0cfc101600000064000000
 ```
 
 ### JSON Mode
@@ -196,6 +219,11 @@ meshcore-proxy --serial /dev/ttyUSB0 --log-level verbose
 ```bash
 meshcore-proxy --serial /dev/ttyUSB0 --log-level info --json
 ```
+
+JSON output is unchanged: events are written to stdout as bare JSON lines, one
+per event, so they can be piped to a parser. They are not log records, so they
+have no timestamp or level tag, and they still appear from the default `info`
+level. At `verbose`, each line also has `payload_hex` and `payload_len`.
 
 ```json
 {"direction": "TO_RADIO", "packet_type": "CMD_APPSTART", "packet_type_raw": 1}

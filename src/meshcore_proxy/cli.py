@@ -80,8 +80,11 @@ Examples:
   meshcore-proxy --tcp 192.168.1.50
   meshcore-proxy --tcp meshcore.local:5000
 
-  # With event logging
+  # With event logging (event lines appear at debug and verbose, not info)
   meshcore-proxy --serial /dev/ttyUSB0 --log-level debug
+
+  # JSON events for a parser (shown from the default info level)
+  meshcore-proxy --serial /dev/ttyUSB0 --json
 
   # Specify the port clients connect to
   meshcore-proxy --serial /dev/ttyUSB0 --port 5000
@@ -143,12 +146,17 @@ Examples:
 
     # Log level: controls both Python logging and event output verbosity
     # off=errors only, error=errors only, warning=warnings+errors,
-    # info=normal (default), debug=debug logging, verbose=debug + full event details
+    # info=normal (default), debug=debug logging + event summaries,
+    # verbose=debug + full event details. --json events start at info.
     parser.add_argument(
         "--log-level",
         default=os.environ.get("LOG_LEVEL", "info"),
         choices=["off", "error", "warning", "info", "debug", "verbose"],
-        help="Log verbosity: off, error, warning, info, debug, verbose (default: info) [env: LOG_LEVEL]",
+        help=(
+            "Log verbosity: off, error, warning, info, debug, verbose (default: info). "
+            "Readable event lines (-> / <-) are DEBUG log records: summaries at debug, "
+            "plus hex payloads at verbose; info and above hide them [env: LOG_LEVEL]"
+        ),
     )
 
     # Output format
@@ -156,7 +164,10 @@ Examples:
         "--json",
         action="store_true",
         default=os.environ.get("LOG_JSON", "").lower() in ("1", "true", "yes"),
-        help="Output event logs as JSON (for parsing) [env: LOG_JSON]",
+        help=(
+            "Output events as JSON lines on stdout instead of log lines; "
+            "shown from --log-level info, hex payloads at verbose [env: LOG_JSON]"
+        ),
     )
 
     # Channel virtualization
@@ -245,12 +256,15 @@ async def run_with_shutdown(proxy: MeshCoreProxy) -> None:
             pass
 
 
-def main() -> int:
-    """Main entry point."""
-    args = parse_args()
+def resolve_log_levels(name: str, json_events: bool = False) -> tuple[int, EventLogLevel]:
+    """Map the --log-level choice to a Python log level and event verbosity.
 
-    # Map unified log level to Python logging and event verbosity
-    level = args.log_level.lower()
+    Readable event lines are logged at DEBUG, so they start at ``debug``;
+    ``verbose`` adds the hex payloads. ``--json`` events are machine output
+    on stdout, not log lines, so they keep their old levels and start at
+    ``info``.
+    """
+    level = name.lower()
     log_level_map = {
         "off": logging.ERROR,
         "error": logging.ERROR,
@@ -263,14 +277,25 @@ def main() -> int:
         "off": EventLogLevel.OFF,
         "error": EventLogLevel.OFF,
         "warning": EventLogLevel.OFF,
-        "info": EventLogLevel.SUMMARY,
+        "info": EventLogLevel.OFF,
         "debug": EventLogLevel.SUMMARY,
         "verbose": EventLogLevel.VERBOSE,
     }
-    log_level = log_level_map[level]
-    event_log_level = event_level_map[level]
+    if json_events and level == "info":
+        return log_level_map[level], EventLogLevel.SUMMARY
+    return log_level_map[level], event_level_map[level]
 
+
+def main() -> int:
+    """Main entry point."""
+    args = parse_args()
+
+    log_level, event_log_level = resolve_log_levels(args.log_level, args.json)
+
+    # force=True: some meshcore versions call logging.basicConfig() on import,
+    # which would otherwise make this a no-op and drop the [LEVEL] format.
     logging.basicConfig(
+        force=True,
         level=log_level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
