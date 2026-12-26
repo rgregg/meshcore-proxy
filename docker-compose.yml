@@ -12,7 +12,10 @@
 #   TCP_PORT           - TCP server port (default: 5000)
 #   BLE_PIN            - BLE pairing PIN (default: 123456)
 #   LOG_LEVEL          - Log verbosity: off, error, warning, info, debug, verbose (default: info)
-#   LOG_JSON           - Output logs as JSON: true/false
+#                        Readable event lines (-> / <-) show at debug (summaries)
+#                        and verbose (plus hex), not at info
+#   LOG_JSON           - Output events as JSON lines on stdout: true/false
+#                        (unchanged; shown from info)
 #   VIRTUALIZE_CHANNELS - Enable channel slot virtualization: true/false
 
 services:

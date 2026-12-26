@@ -132,3 +132,19 @@ async def test_sigint_triggers_graceful_shutdown(mock_serial_connection):
 def test_resolve_log_levels(name, expected):
     """Event output starts at debug, since event lines are DEBUG log records."""
     assert resolve_log_levels(name) == expected
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("off", (logging.ERROR, EventLogLevel.OFF)),
+        ("error", (logging.ERROR, EventLogLevel.OFF)),
+        ("warning", (logging.WARNING, EventLogLevel.OFF)),
+        ("info", (logging.INFO, EventLogLevel.SUMMARY)),
+        ("debug", (logging.DEBUG, EventLogLevel.SUMMARY)),
+        ("verbose", (logging.DEBUG, EventLogLevel.VERBOSE)),
+    ],
+)
+def test_resolve_log_levels_json_keeps_info(name, expected):
+    """--json events keep their old levels: they still start at info."""
+    assert resolve_log_levels(name, json_events=True) == expected

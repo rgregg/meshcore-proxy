@@ -90,7 +90,7 @@ The proxy should accept configuration for:
 - Local connection type (serial or ble)
 - Serial port path or BLE MAC address
 - TCP server bind address and port
-- Event logging verbosity (off, summary, verbose/decoded)
+- Event logging verbosity (via `--log-level`: off, summary, verbose/decoded)
 - Optional: logging level, reconnection settings
 
 ### Event Logging
@@ -100,11 +100,18 @@ The proxy should decode and log MeshCore events for debugging and monitoring:
 - **Log direction**: Indicate whether events are TO radio (from client) or FROM radio (to client)
 - **Event types**: Decode event type enums to human-readable names (e.g., `MSG_SENT`, `CONTACT_RECEIVED`, `DEVICE_INFO`)
 - **Payload summary**: Show relevant payload data (message content, contact names, timestamps, etc.)
-- **Configurable verbosity**:
-  - `--quiet`: No event logging, only errors
-  - `--log-events`: Summary of each event (type, direction, basic info)
-  - `--log-events-verbose`: Full decoded payload details
-- **Output format**: Structured logs suitable for stdout (human readable) or JSON (for parsing)
+- **Configurable verbosity** with one `--log-level` option:
+  - `off`, `error`, `warning`: No event logging
+  - `info` (default): Normal logging; no readable event lines
+  - `debug`: Summary of each event (type, direction, decoded fields)
+  - `verbose`: Summary plus payload size and hex bytes
+- **Output format**:
+  - Readable event lines (`-> ...` to the radio, `<- ...` from it) go through the
+    `meshcore_proxy.proxy` logger at `DEBUG`, so they carry the `[DEBUG]` tag and
+    follow `--log-level`. Never `print()` them. Line breaks in decoded values are
+    escaped so each event is one line.
+  - `--json` writes events as bare JSON lines on stdout for parsing. They are not
+    log records and start at `info` (with hex fields at `verbose`).
 
 ### Error Handling
 
