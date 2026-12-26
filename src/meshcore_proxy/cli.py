@@ -292,7 +292,10 @@ def main() -> int:
 
     log_level, event_log_level = resolve_log_levels(args.log_level, args.json)
 
+    # force=True: some meshcore versions call logging.basicConfig() on import,
+    # which would otherwise make this a no-op and drop the [LEVEL] format.
     logging.basicConfig(
+        force=True,
         level=log_level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
